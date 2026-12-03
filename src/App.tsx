@@ -1175,6 +1175,84 @@ async function loadNativeDropImage(paths: string[]): Promise<string | null> {
   return null
 }
 
+const VIDEO_UPSCALE_MAX_SECONDS = 300
+
+// A video file's length in seconds, read from its metadata (0 when the webview cannot tell).
+function videoFileSeconds(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file)
+    const video = document.createElement('video')
+    let settled = false
+    const finish = (seconds: number) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      URL.revokeObjectURL(url)
+      video.removeAttribute('src')
+      resolve(Number.isFinite(seconds) && seconds > 0 ? seconds : 0)
+    }
+    const timer = window.setTimeout(() => finish(0), 10000)
+    video.preload = 'metadata'
+    video.muted = true
+    video.onloadedmetadata = () => finish(video.duration)
+    video.onerror = () => finish(0)
+    video.src = url
+  })
+}
+
+const MEDIA_EXTENSION_MIME: Record<string, string> = {
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  mkv: 'video/x-matroska',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/opus',
+  flac: 'audio/flac',
+}
+
+// A local path from a native (Linux) drop, out of a plain path or a file:// address.
+function nativeDropLocalPath(raw: string): string {
+  const entry = raw.trim()
+  if (entry.startsWith('/')) return entry.split(/[?#]/)[0]
+  if (entry.startsWith('file://')) {
+    try {
+      return decodeURIComponent(new URL(entry).pathname)
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+// The first dropped video/audio file that a media slot's `accept` list takes, read natively into a File.
+async function loadNativeDropMedia(paths: string[], accept: string): Promise<File | null> {
+  for (const raw of paths) {
+    const path = nativeDropLocalPath(raw)
+    if (!path) continue
+    const name = path.split('/').pop() ?? path
+    const type = MEDIA_EXTENSION_MIME[name.toLowerCase().split('.').pop() ?? ''] ?? ''
+    if (!type) continue
+    const probe = new File([], name, { type })
+    if (!fileMatchesAccept(probe, accept)) continue
+    const bytes = await invoke<ArrayBuffer>('read_dropped_media', { path })
+    return new File([bytes], name, { type })
+  }
+  return null
+}
+
+function nativeDropHasMedia(paths: string[]): boolean {
+  return paths.some((raw) => {
+    const path = nativeDropLocalPath(raw)
+    return path !== '' && (MEDIA_EXTENSION_MIME[path.toLowerCase().split('.').pop() ?? ''] ?? '') !== ''
+  })
+}
+
 function fileMatchesAccept(file: File, accept: string): boolean {
   const fileName = file.name.toLowerCase()
   const fileType = file.type.toLowerCase()
@@ -1460,6 +1538,9 @@ export function App() {
 
   const [sourceImage, setSourceImage] = useState('')
   const [sourceVideo, setSourceVideo] = useState('')
+  // Length of the loaded source video and how many seconds of it to upscale (Topaz takes at most 300).
+  const [sourceVideoSeconds, setSourceVideoSeconds] = useState(0)
+  const [upscaleSeconds, setUpscaleSeconds] = useState(VIDEO_UPSCALE_MAX_SECONDS)
   const [endImage, setEndImage] = useState('')
   const [sourceAudio, setSourceAudio] = useState('')
   // Reference-to-video (R2V) multimodal inputs. Order maps to the <Image N>,
@@ -1535,16 +1616,19 @@ export function App() {
 
   // Linux: the webview does not deliver file drops to the page (it opens the file instead), so the
   // window takes them natively (tauri.linux.conf.json) and hands the path to the picker under the
-  // pointer, or to the first empty image picker on screen. Other platforms use the HTML drop events.
+  // pointer, or to the first empty picker on screen that takes that kind of file: image pickers
+  // for images, media slots (source video, audio, reference videos) for video and audio.
+  // Other platforms use the HTML drop events.
   useEffect(() => {
     let disposed = false
     let unlisten: (() => void) | undefined
-    const pickers = () =>
-      Array.from(document.querySelectorAll<HTMLElement>('[data-image-drop-target]')).filter((element) => element.offsetParent !== null)
+    const DROP_TARGETS = '[data-image-drop-target], [data-media-drop-target]'
+    const visibleTargets = (selector: string) =>
+      Array.from(document.querySelectorAll<HTMLElement>(selector)).filter((element) => element.offsetParent !== null)
     const pickerAt = (position: { x: number; y: number } | undefined) => {
       if (!position) return null
       for (const scale of [window.devicePixelRatio || 1, 1]) {
-        const hit = document.elementFromPoint(position.x / scale, position.y / scale)?.closest<HTMLElement>('[data-image-drop-target]')
+        const hit = document.elementFromPoint(position.x / scale, position.y / scale)?.closest<HTMLElement>(DROP_TARGETS)
         if (hit) return hit
       }
       return null
@@ -1565,8 +1649,37 @@ export function App() {
         highlight(null)
         if (payload.type !== 'drop') return
         if (payload.paths.length === 0) return
-        const visible = pickers()
-        const target = pickerAt(payload.position) ?? visible.find((element) => !element.classList.contains('loaded')) ?? visible[0]
+        const hovered = pickerAt(payload.position)
+        const mediaTarget = hovered?.hasAttribute('data-media-drop-target')
+          ? hovered
+          : !hovered && nativeDropHasMedia(payload.paths)
+            ? (() => {
+                const slots = visibleTargets('[data-media-drop-target]').filter((element) =>
+                  payload.paths.some((raw) => {
+                    const path = nativeDropLocalPath(raw)
+                    const name = path.split('/').pop() ?? ''
+                    const type = MEDIA_EXTENSION_MIME[name.toLowerCase().split('.').pop() ?? ''] ?? ''
+                    return type !== '' && fileMatchesAccept(new File([], name, { type }), element.dataset.mediaDropTarget ?? '')
+                  }),
+                )
+                return slots.find((element) => !element.classList.contains('loaded')) ?? slots[0] ?? null
+              })()
+            : null
+        if (mediaTarget) {
+          loadNativeDropMedia(payload.paths, mediaTarget.dataset.mediaDropTarget ?? '')
+            .then((file) => {
+              if (file) mediaTarget.dispatchEvent(new CustomEvent('venice-media-drop', { detail: file }))
+              else setError('That slot does not take the dropped file.')
+            })
+            .catch((err) => setError(`Could not load that file: ${String(err)}`))
+          return
+        }
+        if (!hovered && nativeDropHasMedia(payload.paths)) {
+          setError('Choose a video model with a video or audio slot and drop the file there.')
+          return
+        }
+        const visible = visibleTargets('[data-image-drop-target]')
+        const target = hovered ?? visible.find((element) => !element.classList.contains('loaded')) ?? visible[0]
         if (!target) {
           setError('Open Edit (or another tab with an image slot) and drop the image there.')
           return
@@ -2803,8 +2916,16 @@ export function App() {
   }
 
   async function loadSourceVideo(file: File) {
-    const dataUrl = await fileToDataUrl(file)
+    const [dataUrl, seconds] = await Promise.all([fileToDataUrl(file), videoFileSeconds(file)])
     setSourceVideo(dataUrl)
+    setSourceVideoSeconds(seconds)
+    setUpscaleSeconds(seconds > 0 ? Math.min(VIDEO_UPSCALE_MAX_SECONDS, Math.round(seconds * 10) / 10) : VIDEO_UPSCALE_MAX_SECONDS)
+  }
+
+  function clearSourceVideo() {
+    setSourceVideo('')
+    setSourceVideoSeconds(0)
+    setUpscaleSeconds(VIDEO_UPSCALE_MAX_SECONDS)
   }
 
   async function loadEndImage(file: File) {
@@ -2952,6 +3073,11 @@ export function App() {
       setLastActionMs(null)
       return
     }
+    const upscaleSecondsToSend = Math.min(
+      VIDEO_UPSCALE_MAX_SECONDS,
+      Number.isFinite(upscaleSeconds) && upscaleSeconds > 0 ? upscaleSeconds : VIDEO_UPSCALE_MAX_SECONDS,
+      sourceVideoSeconds > 0 ? sourceVideoSeconds : VIDEO_UPSCALE_MAX_SECONDS,
+    )
 
     const variantCount = isVideoUpscale ? 1 : clampVariantCount(videoVariants, MAX_VIDEO_VARIANTS)
     const batchId = `video-${Date.now()}-${Math.random().toString(16).slice(2)}`
@@ -2988,6 +3114,8 @@ export function App() {
           prompt: '',
           sourceVideo,
           upscaleFactor: videoUpscaleFactor,
+          durationSeconds: String(upscaleSecondsToSend),
+          sourceDurationSeconds: sourceVideoSeconds > 0 ? sourceVideoSeconds : undefined,
         }
       : {
           model: videoModel,
@@ -3433,11 +3561,14 @@ export function App() {
                       icon={Video}
                       source={sourceVideo}
                       onFile={loadSourceVideo}
-                      onClear={() => setSourceVideo('')}
+                      onClear={clearSourceVideo}
                     />
                     <div className="notice inline" role="note">
                       <Maximize2 size={16} />
-                      <span className="notice-message">Topaz preserves the source duration and FPS. Choose 1x for enhancement, 2x for standard upscale, or 4x for maximum upscale.</span>
+                      <span className="notice-message">
+                        Topaz keeps the FPS and upscales up to {VIDEO_UPSCALE_MAX_SECONDS} seconds. Enter fewer seconds than the clip holds and only the start is sent (trimmed with ffmpeg). Choose 1x for enhancement, 2x for standard upscale, or 4x for maximum upscale.
+                        {sourceVideoSeconds > 0 && ` This clip is ${sourceVideoSeconds.toFixed(1)} s.`}
+                      </span>
                     </div>
                   </div>
                 ) : (
@@ -3489,7 +3620,7 @@ export function App() {
                         icon={Video}
                         source={sourceVideo}
                         onFile={loadSourceVideo}
-                        onClear={() => setSourceVideo('')}
+                        onClear={clearSourceVideo}
                       />
                     )}
                     {supportsAudioInput && (
@@ -3584,12 +3715,22 @@ export function App() {
                 {!isVideoUpscale && <PromptArea label="Negative prompt" value={negativePrompt} onChange={setNegativePrompt} rows={3} />}
                 <div className="control-grid">
                   {isVideoUpscale ? (
-                    <SelectField
-                      label="Scale"
-                      value={`${videoUpscaleFactor}x`}
-                      onChange={(value) => setVideoUpscaleFactor(Number.parseInt(value, 10) as VideoUpscaleFactor)}
-                      options={['1x', '2x', '4x']}
-                    />
+                    <>
+                      <SelectField
+                        label="Scale"
+                        value={`${videoUpscaleFactor}x`}
+                        onChange={(value) => setVideoUpscaleFactor(Number.parseInt(value, 10) as VideoUpscaleFactor)}
+                        options={['1x', '2x', '4x']}
+                      />
+                      <NumberField
+                        label="Seconds"
+                        value={upscaleSeconds}
+                        min={1}
+                        max={sourceVideoSeconds > 0 ? Math.min(VIDEO_UPSCALE_MAX_SECONDS, Math.round(sourceVideoSeconds * 10) / 10) : VIDEO_UPSCALE_MAX_SECONDS}
+                        step={1}
+                        onChange={setUpscaleSeconds}
+                      />
+                    </>
                   ) : (
                     <>
                       {videoDurations.length > 0 && <SelectField label="Duration" value={selectedVideoDuration} onChange={setVideoDuration} options={videoDurations} />}
@@ -4686,7 +4827,22 @@ function MediaSlot({
   onClear?: () => void
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const dropTargetRef = useRef<HTMLDivElement | null>(null)
   const [dragging, setDragging] = useState(false)
+  const chooseFileRef = useRef(chooseFile)
+  chooseFileRef.current = chooseFile
+
+  // Files dropped through the native window drop (Linux) arrive here already read.
+  useEffect(() => {
+    const element = dropTargetRef.current
+    if (!element) return
+    const onNativeDrop = (event: Event) => {
+      const file = (event as CustomEvent<File>).detail
+      if (file instanceof File) chooseFileRef.current(file)
+    }
+    element.addEventListener('venice-media-drop', onNativeDrop)
+    return () => element.removeEventListener('venice-media-drop', onNativeDrop)
+  }, [])
 
   function chooseFile(file: File) {
     if (fileMatchesAccept(file, accept)) void onFile(file)
@@ -4716,6 +4872,8 @@ function MediaSlot({
     <div className={classNames('source-picker', className)}>
       <input ref={inputRef} className="source-file-input" type="file" accept={accept} onChange={handleInput} />
       <div
+        ref={dropTargetRef}
+        data-media-drop-target={accept}
         className={classNames('source-input', source && 'loaded', dragging && 'dragging')}
         onClick={() => inputRef.current?.click()}
         onDragEnter={(event) => {

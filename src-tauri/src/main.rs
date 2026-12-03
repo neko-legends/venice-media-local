@@ -310,6 +310,10 @@ struct QueueMediaRequest {
     aspect_ratio: Option<String>,
     #[serde(alias = "upscale_factor")]
     upscale_factor: Option<u8>,
+    /// Length of the source video in seconds, as the page measured it. Topaz video upscale
+    /// needs it (Venice requires `duration`); probed with ffprobe when absent.
+    #[serde(default, alias = "source_duration_seconds")]
+    source_duration_seconds: Option<f64>,
     #[serde(alias = "force_instrumental")]
     force_instrumental: Option<bool>,
     #[serde(alias = "lyrics_prompt")]
@@ -4534,6 +4538,35 @@ fn read_dropped_image(path: String) -> Result<String, String> {
     Ok(format!("data:{mime_type};base64,{encoded}"))
 }
 
+/// Reads a video or audio file that was dropped on the window, as raw bytes.
+///
+/// On Linux the window takes file drops natively and the page only gets the path, so the media
+/// slots (source video, background audio, reference videos) ask for the bytes here. Only common
+/// video and audio extensions are read.
+#[tauri::command]
+fn read_dropped_media(path: String) -> Result<tauri::ipc::Response, String> {
+    const MAX_BYTES: u64 = 512 * 1024 * 1024;
+    const EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac"];
+    let path = PathBuf::from(path);
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !EXTENSIONS.contains(&extension.as_str()) {
+        return Err("The dropped file is not a video or audio file".to_string());
+    }
+    let metadata = fs::metadata(&path).map_err(|err| format!("Could not read the dropped file: {err}"))?;
+    if !metadata.is_file() {
+        return Err("The dropped item is not a file".to_string());
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err("The dropped file is larger than 512 MB".to_string());
+    }
+    let bytes = fs::read(&path).map_err(|err| format!("Could not read the dropped file: {err}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// Reads an image dropped as a web address (dragged from a browser) as a data URL.
 ///
 /// Linux delivers such drops natively, as the address instead of the file, so the page asks for
@@ -5746,10 +5779,130 @@ async fn queue_video(app: AppHandle, request: QueueMediaRequest) -> Result<Queue
     queue_video_inner(&app, request).await
 }
 
+/// Venice caps Topaz video upscale at this many seconds of input.
+const VIDEO_UPSCALE_MAX_SECONDS: f64 = 300.0;
+
+fn media_tool_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    strip_appimage_environment(&mut command);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.stdin(std::process::Stdio::null());
+    command
+}
+
+/// Length of a video file in seconds, read with ffprobe.
+fn probe_video_seconds(path: &Path) -> Result<f64, String> {
+    let output = media_tool_command("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1"])
+        .arg(path)
+        .output()
+        .map_err(|err| format!("Could not run ffprobe to read the video length (install ffmpeg): {err}"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| "ffprobe could not read the video length".to_string())
+}
+
+/// Readies the source of a Topaz video upscale: Venice needs the input length as `duration`
+/// (at most 300 s). When fewer seconds are asked for than the clip holds (or the clip is longer
+/// than 300 s), the first `seconds` are cut out with ffmpeg (stream copy, no re-encode) before
+/// upload. Returns the video to send and its length in seconds.
+fn prepare_video_upscale_source(
+    video: &str,
+    seconds: Option<f64>,
+    source_seconds: Option<f64>,
+) -> Result<(String, f64), String> {
+    let source_seconds = source_seconds.filter(|value| value.is_finite() && *value > 0.0);
+    let wanted = seconds
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(VIDEO_UPSCALE_MAX_SECONDS)
+        .min(VIDEO_UPSCALE_MAX_SECONDS);
+    // Nothing to cut: the page measured the clip and it fits.
+    if let Some(full) = source_seconds {
+        if wanted >= full - 0.05 {
+            return Ok((video.to_string(), full));
+        }
+    }
+
+    let (bytes, mime) = decode_data_url(video)?;
+    let extension = match mime.as_str() {
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        _ => "mp4",
+    };
+    let stamp = format!("{}-{}", std::process::id(), rand::random::<u64>());
+    let dir = std::env::temp_dir();
+    let input = dir.join(format!("venice-upscale-{stamp}-in.{extension}"));
+    let output = dir.join(format!("venice-upscale-{stamp}-out.{extension}"));
+    let result = (|| {
+        fs::write(&input, &bytes).map_err(|err| format!("Could not stage the video for trimming: {err}"))?;
+        let full = match source_seconds {
+            Some(full) => full,
+            None => probe_video_seconds(&input)?,
+        };
+        if wanted >= full - 0.05 {
+            return Ok((video.to_string(), full));
+        }
+        let status = media_tool_command("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-map", "0:v:0", "-map", "0:a?", "-t", &format!("{wanted:.3}"), "-c", "copy"])
+            .args(if extension == "mp4" || extension == "mov" { vec!["-movflags", "+faststart"] } else { Vec::new() })
+            .arg(&output)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|err| format!("Could not run ffmpeg to trim the video to {wanted} s (install ffmpeg, or enter the full length): {err}"))?;
+        if !status.status.success() {
+            return Err(format!(
+                "ffmpeg could not trim the video: {}",
+                String::from_utf8_lossy(&status.stderr).trim()
+            ));
+        }
+        let trimmed = fs::read(&output).map_err(|err| format!("Could not read the trimmed video: {err}"))?;
+        let length = probe_video_seconds(&output).unwrap_or(wanted).min(VIDEO_UPSCALE_MAX_SECONDS);
+        Ok((
+            format!("data:{mime};base64,{}", general_purpose::STANDARD.encode(&trimmed)),
+            length,
+        ))
+    })();
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+    result
+}
+
 async fn queue_video_inner(
     app: &AppHandle,
-    request: QueueMediaRequest,
+    mut request: QueueMediaRequest,
 ) -> Result<QueueResult, String> {
+    let mut upscale_seconds: Option<f64> = None;
+    if request.model == "topaz-video-upscale" {
+        let video = request
+            .source_video
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| "Add a video to upscale".to_string())?;
+        let wanted = request
+            .duration_seconds
+            .as_deref()
+            .or(request.duration.as_deref())
+            .and_then(|value| value.trim().trim_end_matches('s').parse::<f64>().ok());
+        let known = request.source_duration_seconds;
+        let (video, seconds) = tokio::task::spawn_blocking(move || prepare_video_upscale_source(&video, wanted, known))
+            .await
+            .map_err(|err| format!("Video trimming stopped: {err}"))??;
+        request.source_video = Some(video);
+        request.duration = None;
+        upscale_seconds = Some((seconds * 1000.0).round() / 1000.0);
+    }
     let cached_controls = read_model_cache(app)
         .video_models
         .into_iter()
@@ -5834,6 +5987,9 @@ async fn queue_video_inner(
     }
     if let Some(value) = request.upscale_factor {
         body["upscale_factor"] = json!(value);
+    }
+    if let Some(seconds) = upscale_seconds {
+        body["duration"] = json!(seconds);
     }
 
     // Some text-to-video models are cataloged ambiguously, so the source image
@@ -8168,6 +8324,7 @@ fn main() {
             open_media_file,
             read_dropped_image,
             read_dropped_image_url,
+            read_dropped_media,
             read_clipboard_image,
             burn_folder,
             refresh_models,
