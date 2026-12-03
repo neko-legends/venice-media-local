@@ -170,6 +170,8 @@ type AgentQueuePayload = {
   queueId: string
   status: string
   progressLabel: string
+  // Set when the job ended in an error (e.g. Venice's content moderation blocked it).
+  error?: string
 }
 
 type AgentRemoveResultPathsPayload = {
@@ -1868,6 +1870,7 @@ export function App() {
       if (!ACTIVE_QUEUE_STATUSES.has(payload.status.toLowerCase())) {
         setRemoteQueues((existing) => existing.filter((entry) => entry.id !== id))
         setStatus(`Remote ${JOB_LABELS[payload.kind]} ${payload.progressLabel || payload.status}`)
+        if (payload.error) setError(payload.error)
         setLastActionMs(null)
         return
       }
@@ -2339,45 +2342,59 @@ export function App() {
     let currentStatus = queued.status
     let currentProgress = queued.progressLabel
     let downloadUrl = queued.downloadUrl
+    let passingFailures = 0
 
-    while (ACTIVE_QUEUE_STATUSES.has(currentStatus.toLowerCase())) {
-      if (cancelledRemoteQueueIdsRef.current.has(id)) {
-        cancelledRemoteQueueIdsRef.current.delete(id)
-        throw new QueueCancelledError(`${JOB_LABELS[kind]} Venice queue closed`)
+    // Whatever ends the wait (a result, Venice failing the job, closing it), the job leaves the
+    // queue list so its timer stops.
+    try {
+      while (ACTIVE_QUEUE_STATUSES.has(currentStatus.toLowerCase())) {
+        if (cancelledRemoteQueueIdsRef.current.has(id)) {
+          cancelledRemoteQueueIdsRef.current.delete(id)
+          throw new QueueCancelledError(`${JOB_LABELS[kind]} Venice queue closed`)
+        }
+        await sleep(7000)
+        if (cancelledRemoteQueueIdsRef.current.has(id)) {
+          cancelledRemoteQueueIdsRef.current.delete(id)
+          throw new QueueCancelledError(`${JOB_LABELS[kind]} Venice queue closed`)
+        }
+        let output: RetrieveResult
+        try {
+          output = await call<RetrieveResult>(endpoint, {
+            request: {
+              queueId: queued.queueId,
+              kind: retrieveKind,
+              model,
+              downloadUrl,
+            },
+          })
+          passingFailures = 0
+        } catch (err) {
+          // Venice failing or refusing the job (moderation, 4xx) ends it; a network blip is
+          // polled through a few times first.
+          const message = err instanceof Error ? err.message : String(err)
+          const final = message.startsWith('Venice stopped this job') || message.startsWith('Venice API returned 4')
+          passingFailures += 1
+          if (final || passingFailures > 3) throw err
+          continue
+        }
+        currentStatus = output.status
+        currentProgress = output.progressLabel
+        downloadUrl = mediaDownloadUrl(output.raw) || downloadUrl || ''
+        if (cancelledRemoteQueueIdsRef.current.has(id)) {
+          cancelledRemoteQueueIdsRef.current.delete(id)
+          throw new QueueCancelledError(`${JOB_LABELS[kind]} Venice queue closed`)
+        }
+        setRemoteQueues((existing) =>
+          existing.map((entry) =>
+            entry.id === id ? { ...entry, status: currentStatus, progressLabel: currentProgress } : entry,
+          ),
+        )
+        if (output.result) return output.result
       }
-      await sleep(7000)
-      if (cancelledRemoteQueueIdsRef.current.has(id)) {
-        cancelledRemoteQueueIdsRef.current.delete(id)
-        throw new QueueCancelledError(`${JOB_LABELS[kind]} Venice queue closed`)
-      }
-      const output = await call<RetrieveResult>(endpoint, {
-        request: {
-          queueId: queued.queueId,
-          kind: retrieveKind,
-          model,
-          downloadUrl,
-        },
-      })
-      currentStatus = output.status
-      currentProgress = output.progressLabel
-      downloadUrl = mediaDownloadUrl(output.raw) || downloadUrl || ''
-      if (cancelledRemoteQueueIdsRef.current.has(id)) {
-        cancelledRemoteQueueIdsRef.current.delete(id)
-        throw new QueueCancelledError(`${JOB_LABELS[kind]} Venice queue closed`)
-      }
-      setRemoteQueues((existing) =>
-        existing.map((entry) =>
-          entry.id === id ? { ...entry, status: currentStatus, progressLabel: currentProgress } : entry,
-        ),
-      )
-      if (output.result) {
-        setRemoteQueues((existing) => existing.filter((entry) => entry.id !== id))
-        return output.result
-      }
+      throw new Error(`${JOB_LABELS[kind]} queue ended with status ${currentStatus}`)
+    } finally {
+      setRemoteQueues((existing) => existing.filter((entry) => entry.id !== id))
     }
-
-    setRemoteQueues((existing) => existing.filter((entry) => entry.id !== id))
-    throw new Error(`${JOB_LABELS[kind]} queue ended with status ${currentStatus}`)
   }
 
   async function runAction<T>(label: string, action: () => Promise<T>): Promise<T | null> {

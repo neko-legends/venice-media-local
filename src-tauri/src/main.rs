@@ -4949,6 +4949,36 @@ fn json_status_label(value: &Value) -> String {
         .to_string()
 }
 
+fn is_failed_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_lowercase().as_str(),
+        "failed" | "failure" | "error" | "errored" | "cancelled" | "canceled" | "blocked" | "rejected" | "expired"
+    )
+}
+
+/// Turns Venice's rejection of a queued job into a sentence for the person waiting on it, e.g.
+/// `Venice API returned 422 …: {"error":"Your input was blocked by content moderation.",
+/// "credits_refunded":true}` becomes "Venice stopped this job: Your input was blocked by
+/// content moderation. Credits were refunded."
+fn queued_job_error_message(message: &str) -> String {
+    let json = message.find('{').and_then(|start| serde_json::from_str::<Value>(&message[start..]).ok());
+    let Some(json) = json else {
+        return message.to_string();
+    };
+    let reason = first_string_field(&json, &["error", "message", "reason", "detail"])
+        .or_else(|| json.get("data").and_then(|data| first_string_field(data, &["error", "message", "reason"])))
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    let Some(reason) = reason else {
+        return message.to_string();
+    };
+    let refunded = json.get("credits_refunded").and_then(Value::as_bool) == Some(true);
+    format!(
+        "Venice stopped this job: {reason}{}",
+        if refunded { " Credits were refunded." } else { "" }
+    )
+}
+
 fn is_done_status(status: &str) -> bool {
     matches!(
         status.trim().to_lowercase().as_str(),
@@ -6305,7 +6335,9 @@ async fn retrieve_queued_media(
     {
         body["model"] = json!(model);
     }
-    let response = venice_post_json(endpoint, body).await?;
+    let response = venice_post_json(endpoint, body)
+        .await
+        .map_err(|message| queued_job_error_message(&message))?;
     let content_type = response
         .headers()
         .get(CONTENT_TYPE)
@@ -6332,6 +6364,14 @@ async fn retrieve_queued_media(
 
     let payload: Value = bounded_response_json(response, 8 * 1024 * 1024).await?;
     let status = json_status_label(&payload);
+    if is_failed_status(&status) {
+        let detail = queued_job_error_message(&payload.to_string());
+        return Err(if detail.starts_with("Venice stopped") {
+            detail
+        } else {
+            format!("Venice stopped this job (status {status})")
+        });
+    }
     let prompt = request.model.as_deref().unwrap_or(default_kind);
     let download_url = request
         .download_url
@@ -7401,6 +7441,9 @@ struct AgentQueuePayload {
     queue_id: String,
     status: String,
     progress_label: String,
+    /// Why the job stopped, when it failed: the window shows it and stops the job's timer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -7525,6 +7568,7 @@ fn emit_agent_queue(app: &AppHandle, kind: &str, queue: &QueueResult) {
         queue_id: queue.queue_id.clone(),
         status: queue.status.clone(),
         progress_label: queue.progress_label.clone(),
+        error: None,
     };
     if let Err(error) = app.emit("agent:queue", payload) {
         eprintln!("[agent-control] Failed to emit queue: {error}");
@@ -7543,9 +7587,34 @@ fn emit_agent_queue_status(
         queue_id: queue_id.to_string(),
         status: status.to_string(),
         progress_label: progress_label.to_string(),
+        error: None,
     };
     if let Err(error) = app.emit("agent:queue", payload) {
         eprintln!("[agent-control] Failed to emit queue status: {error}");
+    }
+}
+
+/// Whether a retrieve error means the job is over (Venice refused or failed it) rather than a
+/// passing network problem worth polling through.
+fn is_final_queue_error(message: &str) -> bool {
+    message.starts_with("Venice stopped this job") || message.starts_with("Venice API returned 4")
+}
+
+/// Tells the window a remotely queued job ended in an error, so it shows why and stops the
+/// job's timer instead of spinning until restart.
+fn emit_agent_queue_failure(app: &AppHandle, kind: &str, queue_id: &str, message: &str) {
+    if !is_final_queue_error(message) {
+        return;
+    }
+    let payload = AgentQueuePayload {
+        kind: kind.to_string(),
+        queue_id: queue_id.to_string(),
+        status: "failed".to_string(),
+        progress_label: "Failed".to_string(),
+        error: Some(message.to_string()),
+    };
+    if let Err(error) = app.emit("agent:queue", payload) {
+        eprintln!("[agent-control] Failed to emit queue failure: {error}");
     }
 }
 
@@ -7744,9 +7813,13 @@ async fn agent_retrieve_video(
         emit_agent_navigate(&state.app, "video", "Remote video retrieval started");
     }
     let queue_id = payload.request.queue_id.clone();
-    let output = retrieve_video(state.app.clone(), payload.request)
-        .await
-        .map_err(agent_error)?;
+    let output = match retrieve_video(state.app.clone(), payload.request).await {
+        Ok(output) => output,
+        Err(message) => {
+            emit_agent_queue_failure(&state.app, "video", &queue_id, &message);
+            return Err(agent_error(message));
+        }
+    };
     emit_agent_queue_status(
         &state.app,
         "video",
@@ -7814,9 +7887,13 @@ async fn agent_retrieve_audio(
         "Music · Remote"
     };
     let queue_id = payload.request.queue_id.clone();
-    let output = retrieve_audio(state.app.clone(), payload.request)
-        .await
-        .map_err(agent_error)?;
+    let output = match retrieve_audio(state.app.clone(), payload.request).await {
+        Ok(output) => output,
+        Err(message) => {
+            emit_agent_queue_failure(&state.app, &mode, &queue_id, &message);
+            return Err(agent_error(message));
+        }
+    };
     emit_agent_queue_status(
         &state.app,
         &mode,
@@ -8503,6 +8580,23 @@ mod tests {
         assert_eq!(format_duration_seconds(30.5), "30.5");
         assert_eq!(format_duration_seconds(300.0), "300");
         assert_eq!(format_duration_seconds(0.0), "0.01");
+    }
+
+    #[test]
+    fn moderation_block_reads_as_a_sentence_and_ends_the_job() {
+        let raw = r#"Venice API returned 422 Unprocessable Entity: {"error":"Your input was blocked by content moderation.","credits_refunded":true}"#;
+        let message = queued_job_error_message(raw);
+        assert_eq!(
+            message,
+            "Venice stopped this job: Your input was blocked by content moderation. Credits were refunded."
+        );
+        assert!(is_final_queue_error(&message));
+        assert!(is_final_queue_error("Venice API returned 404 Not Found: gone"));
+        assert!(!is_final_queue_error("error sending request for url"));
+        assert!(!is_final_queue_error("Venice API returned 503 Service Unavailable: busy"));
+        assert_eq!(queued_job_error_message("connection reset"), "connection reset");
+        assert!(is_failed_status("FAILED"));
+        assert!(!is_failed_status("processing"));
     }
 
     #[test]
