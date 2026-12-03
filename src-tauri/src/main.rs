@@ -5779,6 +5779,15 @@ async fn queue_video(app: AppHandle, request: QueueMediaRequest) -> Result<Queue
     queue_video_inner(&app, request).await
 }
 
+/// The longest source clip a model takes, from Venice's rejection of a longer one:
+/// "Video duration (31.3s) exceeds maximum allowed (30s)."
+fn source_video_max_seconds(message: &str) -> Option<f64> {
+    let start = message.find("exceeds maximum allowed (")? + "exceeds maximum allowed (".len();
+    let rest = &message[start..];
+    let end = rest.find("s)")?;
+    rest[..end].trim().parse::<f64>().ok().filter(|value| *value > 0.5)
+}
+
 /// A length in seconds as Venice's video `duration` string: at most two decimals, no trailing zeros.
 fn format_duration_seconds(seconds: f64) -> String {
     let text = format!("{:.2}", ((seconds * 100.0).floor() / 100.0).max(0.01));
@@ -5852,6 +5861,16 @@ fn probe_video_seconds(path: &Path) -> Result<f64, String> {
         .ok_or_else(|| "ffprobe could not read the video length".to_string())
 }
 
+/// Overall bitrate of a video file in bits per second, read with ffprobe.
+fn probe_video_bitrate(path: &Path) -> Option<u64> {
+    let output = media_tool_command("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=bit_rate", "-of", "default=noprint_wrappers=1:nokey=1"])
+        .arg(path)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok().filter(|bits| *bits > 10_000)
+}
+
 /// Readies the source of a Topaz video upscale: Venice needs the input length as `duration`
 /// (at most 300 s). When fewer seconds are asked for than the clip holds (or the clip is longer
 /// than 300 s), the first `seconds` are cut out with ffmpeg (stream copy, no re-encode) before
@@ -5909,11 +5928,49 @@ fn prepare_video_upscale_source(
                 String::from_utf8_lossy(&status.stderr).trim()
             ));
         }
-        let trimmed = fs::read(&output).map_err(|err| format!("Could not read the trimmed video: {err}"))?;
-        let length = probe_video_seconds(&output).unwrap_or(wanted).min(VIDEO_UPSCALE_MAX_SECONDS);
+        // A stream copy can only cut on a packet boundary and may run a little past `wanted`;
+        // models with a hard cap (MiniMax Recast: 30 s) reject that, so cut exactly by
+        // re-encoding (near-lossless H.264) instead.
+        let copied = probe_video_seconds(&output).unwrap_or(wanted);
+        let (output, mime, length) = if copied > wanted + 0.02 {
+            let exact = dir.join(format!("venice-upscale-{stamp}-exact.mp4"));
+            // Capped at the source's bitrate so the cut is never larger than the original
+            // (Venice refuses oversized uploads with 413).
+            let rate_cap: Vec<String> = match probe_video_bitrate(&input) {
+                Some(bits) => vec!["-maxrate".into(), format!("{}k", bits / 1000), "-bufsize".into(), format!("{}k", bits / 500)],
+                None => Vec::new(),
+            };
+            let encoded = media_tool_command("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(&input)
+                .args(["-map", "0:v:0", "-map", "0:a?", "-t", &format!("{wanted:.3}")])
+                .args(["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"])
+                .args(&rate_cap)
+                .args(["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
+                .arg(&exact)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .map_err(|err| format!("Could not run ffmpeg to trim the video: {err}"))?;
+            if !encoded.status.success() {
+                let _ = fs::remove_file(&exact);
+                return Err(format!(
+                    "ffmpeg could not trim the video: {}",
+                    String::from_utf8_lossy(&encoded.stderr).trim()
+                ));
+            }
+            let length = probe_video_seconds(&exact).unwrap_or(wanted);
+            let _ = fs::remove_file(&output);
+            (exact, "video/mp4".to_string(), length)
+        } else {
+            (output.clone(), mime.clone(), copied)
+        };
+        let trimmed = fs::read(&output).map_err(|err| format!("Could not read the trimmed video: {err}"));
+        let _ = fs::remove_file(&output);
+        let trimmed = trimmed?;
         Ok((
             format!("data:{mime};base64,{}", general_purpose::STANDARD.encode(&trimmed)),
-            length,
+            length.min(VIDEO_UPSCALE_MAX_SECONDS),
         ))
     })();
     let _ = fs::remove_file(&input);
@@ -5935,6 +5992,7 @@ async fn queue_video_inner(
     // the Edit V2V models, motion control) take the source clip's length in seconds as
     // `duration`, a numeric string ("31.39"); Venice rejects "Auto" and plain numbers.
     let mut source_video_seconds: Option<f64> = None;
+    let mut original_source_video: Option<(String, Option<f64>, Option<f64>)> = None;
     let has_source_video = request.source_video.as_deref().is_some_and(|value| !value.trim().is_empty());
     let durations_are_auto = cached_controls
         .as_ref()
@@ -5961,6 +6019,7 @@ async fn queue_video_inner(
             .or(request.duration.as_deref())
             .and_then(|value| value.trim().trim_end_matches('s').parse::<f64>().ok());
         let known = request.source_duration_seconds;
+        original_source_video = Some((video.clone(), wanted, known));
         let (video, seconds) = tokio::task::spawn_blocking(move || prepare_video_upscale_source(&video, wanted, known))
             .await
             .map_err(|err| format!("Video trimming stopped: {err}"))??;
@@ -6060,6 +6119,19 @@ async fn queue_video_inner(
         Ok(response) => response,
         Err(message) if is_text_to_video_image_rejection(&message) => {
             strip_video_source_image_for_retry(&mut body);
+            venice_post_json("/video/queue", body).await?
+        }
+        // The source clip is longer than this model takes (MiniMax Recast: 30 s): send its first
+        // seconds, up to the model's maximum, instead.
+        Err(message) if original_source_video.is_some() && source_video_max_seconds(&message).is_some() => {
+            let max = source_video_max_seconds(&message).unwrap_or(VIDEO_UPSCALE_MAX_SECONDS);
+            let (video, wanted, known) = original_source_video.take().unwrap_or_default();
+            let wanted = Some(wanted.unwrap_or(VIDEO_UPSCALE_MAX_SECONDS).min(max - 0.1));
+            let (video, seconds) = tokio::task::spawn_blocking(move || prepare_video_upscale_source(&video, wanted, known))
+                .await
+                .map_err(|err| format!("Video trimming stopped: {err}"))??;
+            body["video_url"] = json!(video);
+            body["duration"] = json!(format_duration_seconds(seconds));
             venice_post_json("/video/queue", body).await?
         }
         Err(message) => return Err(message),
@@ -8434,6 +8506,13 @@ mod tests {
     }
 
     #[test]
+    fn source_video_max_is_read_from_venice_rejection() {
+        let message = r#"Venice API returned 422 Unprocessable Entity: {"error":"Video duration (31.3s) exceeds maximum allowed (30s)."}"#;
+        assert_eq!(source_video_max_seconds(message), Some(30.0));
+        assert_eq!(source_video_max_seconds("Venice API returned 400: duration must be a positive number"), None);
+    }
+
+    #[test]
     fn source_video_that_fits_is_sent_unchanged() {
         let video = "data:video/mp4;base64,AAAA".to_string();
         let (sent, seconds) = prepare_video_upscale_source(&video, Some(31.4), Some(31.393379)).unwrap();
@@ -8456,7 +8535,12 @@ mod tests {
         let (sent, seconds) = prepare_video_upscale_source(&video, Some(30.0), None).unwrap();
         assert!(sent.starts_with("data:video/mp4;base64,"));
         assert_ne!(sent, video);
-        assert!((29.5..31.0).contains(&seconds), "trimmed length {seconds}");
+        assert!((29.9..30.03).contains(&seconds), "trimmed length {seconds}");
+        // Recast's cap: 29.9 s must come out at most 29.9 s (exact cut, not a keyframe overshoot).
+        let (_, seconds) = prepare_video_upscale_source(&video, Some(29.9), Some(65.0)).unwrap();
+        assert!(seconds <= 29.93 && seconds > 29.7, "exact trim length {seconds}");
+        let (sent, _) = prepare_video_upscale_source(&video, Some(29.9), Some(65.0)).unwrap();
+        assert!(sent.len() < video.len(), "a cut must not be larger than the whole clip");
         // Over 300 s asked for: capped, and a 65 s clip fits, so nothing is cut.
         let (sent, seconds) = prepare_video_upscale_source(&video, Some(1000.0), None).unwrap();
         assert_eq!(sent, video);

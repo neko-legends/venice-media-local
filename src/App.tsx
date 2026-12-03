@@ -3755,7 +3755,7 @@ export function App() {
                 {usesSourceVideoLength && (
                   <small className="reference-hint">
                     Uses up to {VIDEO_UPSCALE_MAX_SECONDS} s of the source video
-                    {sourceVideoSeconds > 0 ? ` (this clip is ${sourceVideoSeconds.toFixed(1)} s)` : ''}. Enter fewer seconds to send only the start; the clip is trimmed with ffmpeg before upload.
+                    {sourceVideoSeconds > 0 ? ` (this clip is ${sourceVideoSeconds.toFixed(1)} s)` : ''}. Enter fewer seconds to send only the start. A clip longer than the model takes (MiniMax Recast: 30 s) is cut to its limit. Trimming uses ffmpeg.
                   </small>
                 )}
                 <QueueSummary label="Video queue" stats={jobStats.video} limit={concurrency.video} now={jobNow} />
