@@ -5779,7 +5779,13 @@ async fn queue_video(app: AppHandle, request: QueueMediaRequest) -> Result<Queue
     queue_video_inner(&app, request).await
 }
 
-/// Venice caps Topaz video upscale at this many seconds of input.
+/// A length in seconds as Venice's video `duration` string: at most two decimals, no trailing zeros.
+fn format_duration_seconds(seconds: f64) -> String {
+    let text = format!("{:.2}", ((seconds * 100.0).floor() / 100.0).max(0.01));
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Venice caps video-to-video input (and Topaz upscale) at this many seconds.
 const VIDEO_UPSCALE_MAX_SECONDS: f64 = 300.0;
 
 /// Finds ffmpeg or ffprobe: the folder named by VENICE_FFMPEG (or the binary itself), the folder
@@ -5919,13 +5925,36 @@ async fn queue_video_inner(
     app: &AppHandle,
     mut request: QueueMediaRequest,
 ) -> Result<QueueResult, String> {
-    let mut upscale_seconds: Option<f64> = None;
-    if request.model == "topaz-video-upscale" {
+    let cached_controls = read_model_cache(app)
+        .video_models
+        .into_iter()
+        .find(|model| model.id == request.model)
+        .map(|model| model.controls);
+
+    // Topaz upscale and the video-to-video models whose only duration is "Auto" (MiniMax Recast,
+    // the Edit V2V models, motion control) take the source clip's length in seconds as
+    // `duration`, a numeric string ("31.39"); Venice rejects "Auto" and plain numbers.
+    let mut source_video_seconds: Option<f64> = None;
+    let has_source_video = request.source_video.as_deref().is_some_and(|value| !value.trim().is_empty());
+    let durations_are_auto = cached_controls
+        .as_ref()
+        .and_then(|controls| controls.get("durationOptions"))
+        .and_then(Value::as_array)
+        .is_some_and(|options| {
+            options
+                .iter()
+                .all(|option| option.as_str().is_some_and(|value| value.trim().eq_ignore_ascii_case("auto")))
+        });
+    let asked_auto = request
+        .duration
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("auto"));
+    if request.model == "topaz-video-upscale" || (has_source_video && (durations_are_auto || asked_auto)) {
         let video = request
             .source_video
             .clone()
             .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| "Add a video to upscale".to_string())?;
+            .ok_or_else(|| "Add a source video".to_string())?;
         let wanted = request
             .duration_seconds
             .as_deref()
@@ -5937,13 +5966,8 @@ async fn queue_video_inner(
             .map_err(|err| format!("Video trimming stopped: {err}"))??;
         request.source_video = Some(video);
         request.duration = None;
-        upscale_seconds = Some((seconds * 1000.0).round() / 1000.0);
+        source_video_seconds = Some(seconds);
     }
-    let cached_controls = read_model_cache(app)
-        .video_models
-        .into_iter()
-        .find(|model| model.id == request.model)
-        .map(|model| model.controls);
 
     let mut body = json!({
         "model": request.model.clone(),
@@ -6024,8 +6048,8 @@ async fn queue_video_inner(
     if let Some(value) = request.upscale_factor {
         body["upscale_factor"] = json!(value);
     }
-    if let Some(seconds) = upscale_seconds {
-        body["duration"] = json!(seconds);
+    if let Some(seconds) = source_video_seconds {
+        body["duration"] = json!(format_duration_seconds(seconds));
     }
 
     // Some text-to-video models are cataloged ambiguously, so the source image
@@ -8398,6 +8422,46 @@ fn main() {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn source_video_duration_is_a_numeric_string() {
+        // Venice: "duration must be a positive number", sent as a string ("5" passes, 5.0 fails).
+        assert_eq!(format_duration_seconds(31.393379), "31.39");
+        assert_eq!(format_duration_seconds(5.0), "5");
+        assert_eq!(format_duration_seconds(30.5), "30.5");
+        assert_eq!(format_duration_seconds(300.0), "300");
+        assert_eq!(format_duration_seconds(0.0), "0.01");
+    }
+
+    #[test]
+    fn source_video_that_fits_is_sent_unchanged() {
+        let video = "data:video/mp4;base64,AAAA".to_string();
+        let (sent, seconds) = prepare_video_upscale_source(&video, Some(31.4), Some(31.393379)).unwrap();
+        assert_eq!(sent, video);
+        assert!((seconds - 31.393379).abs() < 1e-9);
+        // No seconds asked for: the whole clip, when it is under 300 s.
+        let (sent, _) = prepare_video_upscale_source(&video, None, Some(65.0)).unwrap();
+        assert_eq!(sent, video);
+    }
+
+    #[test]
+    fn source_video_is_trimmed_to_the_seconds_asked_for() {
+        let Ok(path) = std::env::var("VENICE_TEST_VIDEO") else {
+            eprintln!("VENICE_TEST_VIDEO not set; skipping the ffmpeg trim test");
+            return;
+        };
+        let bytes = fs::read(path).unwrap();
+        let video = format!("data:video/mp4;base64,{}", general_purpose::STANDARD.encode(&bytes));
+        // Length unknown to the page: probed with ffprobe, then cut to 30 s.
+        let (sent, seconds) = prepare_video_upscale_source(&video, Some(30.0), None).unwrap();
+        assert!(sent.starts_with("data:video/mp4;base64,"));
+        assert_ne!(sent, video);
+        assert!((29.5..31.0).contains(&seconds), "trimmed length {seconds}");
+        // Over 300 s asked for: capped, and a 65 s clip fits, so nothing is cut.
+        let (sent, seconds) = prepare_video_upscale_source(&video, Some(1000.0), None).unwrap();
+        assert_eq!(sent, video);
+        assert!((64.0..66.0).contains(&seconds));
+    }
 
     #[test]
     fn inpaint_catalog_models_are_edit_models() {

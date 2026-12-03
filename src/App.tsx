@@ -2154,6 +2154,11 @@ export function App() {
   const videoResolutions = supportedControlArray(currentVideoModel, 'resolutionOptions', VIDEO_RESOLUTION_OPTIONS)
   const videoRatios = supportedControlArray(currentVideoModel, 'aspectRatioOptions', VIDEO_ASPECT_OPTIONS)
   const selectedVideoDuration = selectedControlOption(videoDurations, videoDuration, controlString(currentVideoModel, 'defaultDuration'))
+  // Video-to-video models whose only duration is "Auto" (Recast, Edit V2V, motion control) and
+  // Topaz upscale take the source clip's length as `duration` in seconds (Venice rejects "Auto").
+  // They get a Seconds field instead of the Duration select; fewer seconds trims the clip's start.
+  const usesSourceVideoLength =
+    isVideoUpscale || (supportsVideoInput && videoDurations.every((option) => option.trim().toLowerCase() === 'auto'))
   const selectedVideoResolution = selectedControlOption(videoResolutions, videoResolution, controlString(currentVideoModel, 'defaultResolution'))
   const selectedVideoAspectRatio = selectedControlOption(videoRatios, videoAspectRatio, controlString(currentVideoModel, 'defaultAspectRatio'))
   const supportsMusicDuration = controlBool(currentMusicModel, 'supportsDurationSeconds', true)
@@ -3073,7 +3078,7 @@ export function App() {
       setLastActionMs(null)
       return
     }
-    const upscaleSecondsToSend = Math.min(
+    const sourceSecondsToSend = Math.min(
       VIDEO_UPSCALE_MAX_SECONDS,
       Number.isFinite(upscaleSeconds) && upscaleSeconds > 0 ? upscaleSeconds : VIDEO_UPSCALE_MAX_SECONDS,
       sourceVideoSeconds > 0 ? sourceVideoSeconds : VIDEO_UPSCALE_MAX_SECONDS,
@@ -3114,7 +3119,7 @@ export function App() {
           prompt: '',
           sourceVideo,
           upscaleFactor: videoUpscaleFactor,
-          durationSeconds: String(upscaleSecondsToSend),
+          durationSeconds: String(sourceSecondsToSend),
           sourceDurationSeconds: sourceVideoSeconds > 0 ? sourceVideoSeconds : undefined,
         }
       : {
@@ -3134,6 +3139,11 @@ export function App() {
       if (supportsSourceImage && sourceImage) request.sourceImage = sourceImage
       if (supportsSourceImage && supportsEndImage && endImage) request.endImage = endImage
       if (supportsVideoInput && sourceVideo) request.sourceVideo = sourceVideo
+      if (usesSourceVideoLength && sourceVideo) {
+        request.duration = undefined
+        request.durationSeconds = String(sourceSecondsToSend)
+        if (sourceVideoSeconds > 0) request.sourceDurationSeconds = sourceVideoSeconds
+      }
       if (supportsAudioInput && sourceAudio) request.sourceAudio = sourceAudio
     }
 
@@ -3566,8 +3576,7 @@ export function App() {
                     <div className="notice inline" role="note">
                       <Maximize2 size={16} />
                       <span className="notice-message">
-                        Topaz keeps the FPS and upscales up to {VIDEO_UPSCALE_MAX_SECONDS} seconds. Enter fewer seconds than the clip holds and only the start is sent (trimmed with ffmpeg). Choose 1x for enhancement, 2x for standard upscale, or 4x for maximum upscale.
-                        {sourceVideoSeconds > 0 && ` This clip is ${sourceVideoSeconds.toFixed(1)} s.`}
+                        Topaz keeps the FPS. Choose 1x for enhancement, 2x for standard upscale, or 4x for maximum upscale.
                       </span>
                     </div>
                   </div>
@@ -3722,25 +3731,33 @@ export function App() {
                         onChange={(value) => setVideoUpscaleFactor(Number.parseInt(value, 10) as VideoUpscaleFactor)}
                         options={['1x', '2x', '4x']}
                       />
-                      <NumberField
-                        label="Seconds"
-                        value={upscaleSeconds}
-                        min={1}
-                        max={sourceVideoSeconds > 0 ? Math.min(VIDEO_UPSCALE_MAX_SECONDS, Math.round(sourceVideoSeconds * 10) / 10) : VIDEO_UPSCALE_MAX_SECONDS}
-                        step={1}
-                        onChange={setUpscaleSeconds}
-                      />
                     </>
                   ) : (
                     <>
-                      {videoDurations.length > 0 && <SelectField label="Duration" value={selectedVideoDuration} onChange={setVideoDuration} options={videoDurations} />}
+                      {videoDurations.length > 0 && !usesSourceVideoLength && <SelectField label="Duration" value={selectedVideoDuration} onChange={setVideoDuration} options={videoDurations} />}
                       {videoResolutions.length > 0 && <SelectField label="Resolution" value={selectedVideoResolution} onChange={setVideoResolution} options={videoResolutions} />}
                       {videoRatios.length > 0 && <SelectField label="Aspect" value={selectedVideoAspectRatio} onChange={setVideoAspectRatio} options={videoRatios} />}
                       <NumberField label="Variants" value={videoVariants} min={1} max={MAX_VIDEO_VARIANTS} step={1} onChange={setVideoVariants} />
                     </>
                   )}
+                  {usesSourceVideoLength && (
+                    <NumberField
+                      label="Seconds"
+                      value={upscaleSeconds}
+                      min={1}
+                      max={sourceVideoSeconds > 0 ? Math.min(VIDEO_UPSCALE_MAX_SECONDS, Math.round(sourceVideoSeconds * 10) / 10) : VIDEO_UPSCALE_MAX_SECONDS}
+                      step={1}
+                      onChange={setUpscaleSeconds}
+                    />
+                  )}
                   <NumberField label="Concurrent" value={concurrency.video} min={1} max={12} step={1} onChange={(value) => updateConcurrency('video', value)} />
                 </div>
+                {usesSourceVideoLength && (
+                  <small className="reference-hint">
+                    Uses up to {VIDEO_UPSCALE_MAX_SECONDS} s of the source video
+                    {sourceVideoSeconds > 0 ? ` (this clip is ${sourceVideoSeconds.toFixed(1)} s)` : ''}. Enter fewer seconds to send only the start; the clip is trimmed with ffmpeg before upload.
+                  </small>
+                )}
                 <QueueSummary label="Video queue" stats={jobStats.video} limit={concurrency.video} now={jobNow} />
                 <SubmitButton busy={jobStats.video.running > 0} icon={isVideoUpscale ? Maximize2 : Video}>
                   {isVideoUpscale ? 'Scale Video' : 'Queue Video'}
