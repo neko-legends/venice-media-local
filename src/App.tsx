@@ -2116,8 +2116,16 @@ export function App() {
   // Video-to-video models (extend, recast, motion control, V2V) take a source video.
   const supportsVideoInput = !isVideoUpscale && controlBool(currentVideoModel, 'supportsSourceVideo', false)
   // Motion control animates a character image with the motion of the source video.
+  const isMotionControl = /motion-control/.test(videoModelId)
+  // Edit (V2V) models that Venice's catalog gives a reference-image rule but no reference slots
+  // (Wan 2.7 Edit, Kling 4.0 Edit, HappyHorse Edit) take one guiding image as `image_url`;
+  // Venice rejects reference_image_urls for them. Recast keeps its reference slots.
+  const videoRawConstraints = currentVideoModel?.controls?.rawConstraints
+  const takesGuideImage = supportsVideoInput && !isMotionControl && maxReferenceImages === 0
+    && typeof videoRawConstraints === 'object' && videoRawConstraints !== null
+    && 'reference_image_min_short_side_pixels' in videoRawConstraints
   const supportsSourceImage = !isReferenceToVideo && !isTextToVideo
-    && (!supportsVideoInput || /motion-control/.test(videoModelId))
+    && (!supportsVideoInput || isMotionControl || takesGuideImage)
   const supportsAudioInput = !isVideoUpscale && !isReferenceToVideo && controlBool(currentVideoModel, 'supportsAudioInput', false)
 
   // Resize the R2V reference arrays to match the selected model's caps when the
@@ -3632,7 +3640,7 @@ export function App() {
                       </div>
                     ) : (
                       <SourcePicker
-                        label={/motion-control/.test(videoModelId) ? 'Character Image' : 'Source Image'}
+                        label={isMotionControl ? 'Character Image' : takesGuideImage ? 'Reference Image (optional)' : 'Source Image'}
                         source={sourceImage}
                         onFile={loadSourceImage}
                         onSource={(value) => void setSourceImageFromData(value)}
