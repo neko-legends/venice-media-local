@@ -5782,8 +5782,44 @@ async fn queue_video(app: AppHandle, request: QueueMediaRequest) -> Result<Queue
 /// Venice caps Topaz video upscale at this many seconds of input.
 const VIDEO_UPSCALE_MAX_SECONDS: f64 = 300.0;
 
+/// Finds ffmpeg or ffprobe: the folder named by VENICE_FFMPEG (or the binary itself), the folder
+/// the app runs from, the usual Windows install places, then PATH.
+fn find_media_tool(program: &str) -> PathBuf {
+    let file_name = if cfg!(target_os = "windows") { format!("{program}.exe") } else { program.to_string() };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(value) = std::env::var_os("VENICE_FFMPEG").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.is_dir() {
+            candidates.push(path.join(&file_name));
+            candidates.push(path.join("bin").join(&file_name));
+        } else if let Some(parent) = path.parent() {
+            candidates.push(parent.join(&file_name));
+        }
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
+        candidates.push(dir.join(&file_name));
+        candidates.push(dir.join("ffmpeg").join(&file_name));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local).join("Microsoft").join("WinGet").join("Links").join(&file_name));
+        }
+        for root in ["C:\\ffmpeg\\bin", "C:\\Program Files\\ffmpeg\\bin", "C:\\ProgramData\\chocolatey\\bin"] {
+            candidates.push(PathBuf::from(root).join(&file_name));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            candidates.push(PathBuf::from(home).join("scoop").join("shims").join(&file_name));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(program))
+}
+
 fn media_tool_command(program: &str) -> Command {
-    let mut command = Command::new(program);
+    let mut command = Command::new(find_media_tool(program));
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     strip_appimage_environment(&mut command);
     #[cfg(target_os = "windows")]
