@@ -1133,6 +1133,13 @@ function isImageFile(file: File): boolean {
 }
 
 // Local image files named in a drop's `text/uri-list` (how some Linux drops arrive instead of file objects).
+// A local path as a file:// URL, each segment escaped (spaces, #, ? and non-ASCII names).
+function fileUrlForPath(path: string): string {
+  const normalized = path.replace(/\\/g, '/')
+  const rooted = normalized.startsWith('/') ? normalized : `/${normalized}`
+  return `file://${rooted.split('/').map((segment, index) => (index === 1 && /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment))).join('/')}`
+}
+
 function droppedImagePaths(dataTransfer: DataTransfer): string[] {
   const text = dataTransfer.getData('text/uri-list') || dataTransfer.getData('text/plain')
   return text
@@ -4388,15 +4395,21 @@ const ResultCard = memo(function ResultCard({
         <img
           src={previewSource}
           alt={result.name}
-          draggable
+          draggable={Boolean(result.filePath)}
           onError={() => {
             if (!useDataUrlPreview && result.dataUrl) setUseDataUrlPreview(true)
           }}
           onDragStart={(event) => {
-            // Results kept on disk have no inline data: pass the file instead.
-            const value = result.dataUrl || (result.filePath ? `file://${encodeURI(result.filePath)}` : '')
-            event.dataTransfer.setData('application/x-venice-image', value)
-            event.dataTransfer.setData('text/plain', value)
+            // A result is dragged as its image file and nothing else: a file:// link in
+            // text/uri-list, the type file managers use, which browsers and other apps take as a
+            // file drop. Never the image's data as text: a multi-megabyte data URL on the drag
+            // froze the app (the UI thread blocks writing it to a receiver that does not read).
+            if (!result.filePath) {
+              event.preventDefault()
+              return
+            }
+            event.dataTransfer.clearData()
+            event.dataTransfer.setData('text/uri-list', fileUrlForPath(result.filePath))
             event.dataTransfer.effectAllowed = 'copy'
           }}
         />
